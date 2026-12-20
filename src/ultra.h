@@ -95,6 +95,8 @@ void sqx_ultra_init(sqx_ultra *u);
 void sqx_ultra_free(sqx_ultra *u);
 int  sqx_ultra_decode(sqx_ultra *u, const uint8_t *data, size_t dlen,
                       uint64_t orig_size, int solid, uint32_t dict_size);
+int  sqx_ultra_encode(sqx_ultra *u, const uint8_t *src, size_t len,
+                      uint32_t dict_size, uint8_t **out, size_t *out_len);
 
 #endif /* SQX_ULTRA_H */
 

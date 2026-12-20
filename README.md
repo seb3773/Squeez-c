@@ -28,11 +28,12 @@ This project is a complete, standalone, freestanding C tool combining both **arc
     - Faithful C implementation of PPMd var. I (`Ppmd8`, Dmitry Shkarin) driven by the SQX carryless range coder.
     - Model persistence across solid file boundaries, full arena allocator, and order 2–16 / memory 4–128 MB support.
   - **Method 7 (Ultra Compression — LZ77 + Carryless Range Coder)**:
-    - Dedicated SQX 2.0 high-ratio compression engine pairing byte-level LZ77 with state-conditioned probability models.
+    - Dedicated SQX 2.0 high-ratio compression engine pairing byte-level LZ77 with state-conditioned probability models, with both decompression and pure-C compression support (`sqx create --fmt=20 --method=7`).
     - Fenwick-tree based adaptive byte models (high/low nibble decomposition with periodic halving) for literal encoding.
     - Multi-context binary bit models for match/literal and repeat-match decisions (`is_match`, `is_rep`).
     - 4-slot match distance history (`rep[0..3]`), single-byte repeat (`rep 4`), and previous-match repeat (`rep 5`).
     - 50-slot Fenwick distance models with `low4` refinement and 9-slot length models with hierarchical sub-trees.
+    - Encoder probability/range primitives mirror the reference bitstream token-for-token (validated bit-identical against reference Ultra streams when re-encoding decoded token sequences).
     - Seamless continuation across multi-file solid archives (preserving sliding window history and model frequencies).
   - **Multimedia & Delta Transforms**:
     - Multi-channel 8-bit and 16-bit delta filters (`DeconvRType`) with initial adaptation frequency `0xFF`, paired with Fenwick-tree cumulative frequency range decoding (`DecodeRcData`).
@@ -115,7 +116,7 @@ sqx [options] <command> [arguments...]
 | `-u`, `--unix` | Format paths as Unix relative paths (`/` forward slashes, lowercase) |
 | `-1`, `--bare` | Bare output format (one path per line, ideal for scripts, `xargs`, `grep`) |
 | `--fmt=11\|20` | Archive container and codec version (`11` = SQX 1.1, `20` = SQX 2.0; default: `11`) |
-| `--method=1..6` | Compression method (`1` = Fast, `2` = Normal, `3` = High, `4` = Best LZH, `5` = Audio, `6` = Text PPMd) |
+| `--method=1..7` | Compression method (`1` = Fast, `2` = Normal, `3` = High, `4` = Best LZH, `5` = Audio, `6` = Text PPMd, `7` = Ultra LZ77+RC) |
 | `--dict=KB` | Dictionary size in KB (`32` up to `32768`; default: `4096`) |
 | `--ppm-order=2..16` | Model order for Method 6 PPMd text compression (default: `6` for `sqc`, `8` for GUI) |
 | `--ppm-mem=4..128` | Model arena memory in MB for Method 6 PPMd (default: `32`) |
@@ -181,6 +182,9 @@ sqx [options] <command> [arguments...]
 
 # Create a high-ratio PPMd text archive (Method 6, Order 8, 32 MB arena)
 ./build/sqx create books.sqx --fmt=20 --method=6 --ppm-order=8 --ppm-mem=32 doc.txt manual.txt
+
+# Create an SQX 2.0 Ultra archive (Method 7, LZ77 + range coder, 4 MB dictionary)
+./build/sqx create ultra.sqx --fmt=20 --method=7 --dict=4096 file1.bin file2.bin
 
 # Create a SQX 1.1 legacy compatible archive
 ./build/sqx create legacy.sqx --fmt=11 --method=2 --dict=2048 document.pdf

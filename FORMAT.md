@@ -2,7 +2,7 @@
 
 **Author:** Native C reverse-engineering and reimplementation by [seb3773](https://github.com/seb3773)  
 **Historical Origin:** Sven Ritter / SQX Development (1993–2008)  
-**Status:** Complete, reverse-engineered specification covering container versions 1.1 and 2.0, codecs 0–6, multimedia transforms, and audio predictors.  
+**Status:** Complete, reverse-engineered specification covering container versions 1.1 and 2.0, codecs 0–7, multimedia transforms, and audio predictors.  
 **Legal Notice:** This reverse-engineering work was conducted strictly for the purposes of software interoperability and digital data preservation (under European Directive 2009/24/EC) to reconstruct the container structures, prediction filters, and entropy decoding/encoding algorithms of an obsolete historical archive format.
 
 ---
@@ -403,7 +403,7 @@ Inverted per channel using 5 predictor tables. In both SQX 1.1 and 2.0, the delt
 
 ### 3.6 Method 7: Ultra Compression Engine (LZ77 + Probabilistic Range Coder)
 
-Method 7 introduces the high-ratio **Ultra** compression engine in SQX 2.0, pairing byte-level LZ77 with state-conditioned probability models driven by the SQX carryless range coder.
+Method 7 introduces the high-ratio **Ultra** compression engine in SQX 2.0, pairing byte-level LZ77 with state-conditioned probability models driven by the SQX carryless range coder. Both decompression and compression are implemented: the encoder reuses the exact adaptive model update rules and range-coder primitives of the decoder, so streams are fully interoperable with legacy SQX 2.0 tools.
 
 #### 1. Range Coder Architecture
 - **Registers**: 32-bit `low`, `range`, `code`.

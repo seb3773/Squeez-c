@@ -3,6 +3,7 @@
  * Pure C99, freestanding, zero external dependencies.
  */
 #include "ultra.h"
+#include "bitw.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -563,3 +564,590 @@ int sqx_ultra_decode(sqx_ultra *u, const uint8_t *data, size_t dlen,
     return (u->out_len == orig_size);
 }
 
+/* ====================================================================== */
+/* Ultra encoder (method 7): LZ77 + carryless range coder                 */
+/* ====================================================================== */
+
+/* Range encoder core -- exact inverse of the decoder primitive above. */
+typedef struct {
+    uint32_t  low;
+    uint32_t  range;
+    sqx_bitw *w;
+} sqx_ultra_rce;
+
+static void uenc_rc_norm(sqx_ultra_rce *rc)
+{
+    for (;;) {
+        uint32_t low = rc->low;
+        uint32_t rng = rc->range;
+        if ((low ^ (low + rng)) < SQX_ULTRA_RC_TOP) {
+            /* emit below */
+        } else if (rng < SQX_ULTRA_RC_BOT) {
+            rc->range = (0u - low) & (SQX_ULTRA_RC_BOT - 1);
+            /* emit below */
+        } else {
+            break;
+        }
+        sqx_bitw_put(rc->w, rc->low >> 24, 8);
+        rc->range <<= 8;
+        rc->low <<= 8;
+    }
+}
+
+static void uenc_rc_put(sqx_ultra_rce *rc, uint32_t cum, uint32_t freq,
+                        uint32_t total)
+{
+    uint32_t q = rc->range / total;
+    rc->low += cum * q;
+    rc->range = freq * q;
+    uenc_rc_norm(rc);
+}
+
+static void uenc_rc_bits(sqx_ultra_rce *rc, uint32_t val, int nbits)
+{
+    for (int i = nbits - 1; i >= 0; i--) {
+        rc->range >>= 1;
+        if ((val >> i) & 1u)
+            rc->low += rc->range;
+        uenc_rc_norm(rc);
+    }
+}
+
+static void uenc_rc_flush(sqx_ultra_rce *rc)
+{
+    for (int i = 0; i < 4; i++) {
+        sqx_bitw_put(rc->w, rc->low >> 24, 8);
+        rc->low <<= 8;
+    }
+}
+
+/* Binary probability model encode (mirrors bit_model_decode). */
+static void uenc_bit(sqx_ultra_bitmodel *m, sqx_ultra_rce *rc, int bit)
+{
+    if (bit) {
+        uenc_rc_put(rc, m->freq[0], m->freq[1], m->tot_freq);
+        m->freq[1] += m->incr;
+    } else {
+        uenc_rc_put(rc, 0, m->freq[0], m->tot_freq);
+        m->freq[0] += m->incr;
+    }
+    m->tot_freq += m->incr;
+    if (m->tot_freq > m->max_freq) {
+        m->freq[0] -= (m->freq[0] >> 1);
+        m->freq[1] -= (m->freq[1] >> 1);
+        m->tot_freq = m->freq[0] + m->freq[1];
+    }
+}
+
+/* Fenwick-tree model encode (mirrors fenwick_decode). */
+static void uenc_fenwick(sqx_ultra_fenwick *m, sqx_ultra_rce *rc,
+                         uint32_t sym)
+{
+    uint32_t cum;
+
+    if (sym == 0) {
+        cum = 0;
+    } else {
+        uint32_t k = sym - 1;
+        cum = m->tree[0];
+        while (k > 0) {
+            cum += m->tree[k];
+            k &= k - 1;
+        }
+    }
+    uenc_rc_put(rc, cum, m->freq[sym], m->tot_freq);
+
+    /* Update model (mirrors sync in decoder + D800). */
+    m->freq[sym] += m->incr;
+    if (sym == 0) {
+        m->tree[0] += m->incr;
+    } else {
+        uint32_t idx = sym;
+        while (idx < m->nsym) {
+            m->tree[idx] += m->incr;
+            idx += idx & (0u - idx);
+        }
+    }
+    m->tot_freq += m->incr;
+
+    if (m->tot_freq > m->max_freq) {
+        for (uint32_t i = 0; i < m->nsym; i++) {
+            uint32_t d = m->freq[i] >> 1;
+            if (i == 0) {
+                m->tree[0] -= d;
+            } else {
+                uint32_t idx = i;
+                while (idx < m->nsym) {
+                    m->tree[idx] -= d;
+                    idx += idx & (0u - idx);
+                }
+            }
+            m->tot_freq -= d;
+            m->freq[i] -= d;
+        }
+    }
+}
+
+static void uenc_byte(sqx_ultra_bytemodel *m, sqx_ultra_rce *rc,
+                      uint32_t byte)
+{
+    uint32_t hi = byte >> 4;
+    uenc_fenwick(&m->high_model, rc, hi);
+    uenc_fenwick(&m->low_models[hi], rc, byte & 15u);
+}
+
+/* Encode a match/repeat length using slot 0..8 + optional sub-model + 14b. */
+static void uenc_length(sqx_ultra *u, sqx_ultra_rce *rc, int is_rep,
+                        uint32_t length, uint32_t state)
+{
+    static const uint32_t base[9] = { 2, 3, 4, 6, 10, 18, 34, 66, 130 };
+    static const uint32_t nsym[9] = { 0, 0, 2, 4, 8, 16, 32, 64, 128 };
+    uint32_t slot, sub = 0;
+
+    if (length < 4)
+        slot = length - 2;                       /* 2 -> 0, 3 -> 1 */
+    else if (length < 6)
+        slot = 2;
+    else if (length < 10)
+        slot = 3;
+    else if (length < 18)
+        slot = 4;
+    else if (length < 34)
+        slot = 5;
+    else if (length < 66)
+        slot = 6;
+    else if (length < 130)
+        slot = 7;
+    else
+        slot = 8;
+
+    if (slot >= 2) {
+        if (slot == 8 && length >= 257)
+            sub = 127;
+        else
+            sub = length - base[slot];
+    }
+
+    {   /* slot mode */
+        sqx_ultra_fenwick *ms = is_rep ? &u->rep_len_slot[state]
+                                       : &u->len_slot[state];
+        uenc_fenwick(ms, rc, slot);
+        if (nsym[slot] > 0) {
+            sqx_ultra_fenwick *ss = is_rep
+                ? &u->rep_len_sub[state][slot]
+                : &u->len_sub[state][slot];
+            uenc_fenwick(ss, rc, sub);
+        }
+    }
+    if (length >= 257)
+        uenc_rc_bits(rc, length - 257, 14);
+}
+
+static void uenc_distance(sqx_ultra *u, sqx_ultra_rce *rc,
+                          uint32_t length, uint32_t d)
+{
+    uint32_t slot = 0, extra, base, direct;
+    uint32_t dist_idx = (length == 2) ? 0 : (length == 3) ? 1
+                     : (length == 4) ? 2 : 3;
+
+    while (slot < 49u) {
+        uint32_t e = ULTRA_DIST_EXTRA[slot];
+        uint32_t hi = ULTRA_DIST_BASE[slot] + (1u << e) - 1u;
+        if (d <= hi)
+            break;
+        slot++;
+    }
+    base = ULTRA_DIST_BASE[slot];
+    extra = ULTRA_DIST_EXTRA[slot];
+
+    uenc_fenwick(&u->dist_slot[dist_idx], rc, slot);
+    if (extra == 0)
+        return;
+    direct = d - base;
+    if (extra < 4) {
+        uenc_rc_bits(rc, direct, (int)extra);
+    } else {
+        uenc_rc_bits(rc, direct >> 4, (int)(extra - 4));
+        uenc_fenwick(&u->dist_low4, rc, direct & 15u);
+    }
+}
+
+/* ---------------------------------------------------------- LZ matcher */
+
+#define UM_HASH_BITS 16
+#define UM_HASH_SIZE (1u << UM_HASH_BITS)
+#define UM_MIN_MATCH 2u
+#define UM_MAX_MATCH 16640u
+
+static inline uint32_t um_hash3(const uint8_t *p)
+{
+    uint32_t v = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+    return (v * 2654435761u) >> (32 - UM_HASH_BITS);
+}
+
+static inline uint32_t um_hash2(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 8) | p[1];
+}
+
+static uint32_t um_match_len(const uint8_t *a, const uint8_t *b,
+                             uint32_t maxlen)
+{
+    uint32_t l = 0;
+    while (l + 8 <= maxlen) {
+        uint64_t xa, xb, diff;
+        memcpy(&xa, a + l, 8);
+        memcpy(&xb, b + l, 8);
+        diff = xa ^ xb;
+        if (diff) {
+            while (l < maxlen && a[l] == b[l])
+                l++;
+            return l;
+        }
+        l += 8;
+    }
+    while (l < maxlen && a[l] == b[l])
+        l++;
+    return l;
+}
+
+typedef struct {
+    const uint8_t *buf;
+    uint32_t n, dic;
+    uint32_t prev_size, prev_mask;
+    int      ring;
+    int      max_chain;
+    int32_t *prev;
+    int32_t *head;
+    int32_t *last2;
+} um_matcher;
+
+static int um_matcher_init(um_matcher *m, const uint8_t *buf, uint32_t n,
+                           uint32_t dic, int max_chain)
+{
+    uint32_t psize;
+
+    if (dic == 0)
+        dic = 32768u;
+    if (dic < n) {
+        uint32_t p2 = 32768u;
+        while (p2 < dic && p2 < 0x80000000u)
+            p2 <<= 1;
+        if (p2 > n) {
+            psize = n ? n : 1u;
+            m->ring = 0;
+        } else {
+            psize = p2;
+            m->ring = 1;
+        }
+    } else {
+        psize = n ? n : 1u;
+        m->ring = 0;
+    }
+    m->buf = buf;
+    m->n = n;
+    m->dic = dic;
+    m->prev_size = psize;
+    m->prev_mask = psize - 1u;
+    m->max_chain = max_chain;
+    m->prev = (int32_t *)malloc(sizeof(int32_t) * (size_t)psize);
+    m->head = (int32_t *)malloc(sizeof(int32_t) * UM_HASH_SIZE);
+    m->last2 = (int32_t *)malloc(sizeof(int32_t) * 65536u);
+    if (!m->prev || !m->head || !m->last2) {
+        free(m->prev); free(m->head); free(m->last2);
+        m->prev = m->head = m->last2 = NULL;
+        return 0;
+    }
+    memset(m->prev, 0xFF, sizeof(int32_t) * (size_t)psize);
+    memset(m->head, 0xFF, sizeof(int32_t) * UM_HASH_SIZE);
+    memset(m->last2, 0xFF, sizeof(int32_t) * 65536u);
+    return 1;
+}
+
+static void um_matcher_free(um_matcher *m)
+{
+    free(m->prev); free(m->head); free(m->last2);
+    m->prev = m->head = m->last2 = NULL;
+}
+
+static inline uint32_t um_slot(const um_matcher *m, uint32_t pos)
+{
+    return m->ring ? (pos & m->prev_mask) : pos;
+}
+
+static inline void um_insert(um_matcher *m, uint32_t pos)
+{
+    if (pos + 1u < m->n)
+        m->last2[um_hash2(m->buf + pos)] = (int32_t)pos;
+    if (pos + 2u < m->n) {
+        uint32_t h = um_hash3(m->buf + pos);
+        uint32_t s = um_slot(m, pos);
+        m->prev[s] = m->head[h];
+        m->head[h] = (int32_t)pos;
+    }
+}
+
+static void um_insert_range(um_matcher *m, uint32_t pos, uint32_t n)
+{
+    for (uint32_t i = 0; i < n && pos + i < m->n; i++)
+        um_insert(m, pos + i);
+}
+
+static uint32_t um_find_match(um_matcher *m, uint32_t pos,
+                              uint32_t *out_dist)
+{
+    uint32_t maxlen = m->n - pos;
+    uint32_t best_len = 0, best_dist = 0;
+    int chain;
+
+    if (maxlen > UM_MAX_MATCH)
+        maxlen = UM_MAX_MATCH;
+    if (maxlen < UM_MIN_MATCH)
+        return 0;
+
+    /* Short 2-byte candidate table (also handles last positions). */
+    if (pos + 1u < m->n) {
+        int32_t c = m->last2[um_hash2(m->buf + pos)];
+        if (c >= 0) {
+            uint32_t cand = (uint32_t)c;
+            if (cand < pos) {
+                uint32_t dist = pos - cand;
+                if (dist >= 1u && dist <= m->dic) {
+                    uint32_t l = um_match_len(m->buf + pos,
+                                              m->buf + pos - dist, maxlen);
+                    if (l > best_len) {
+                        best_len = l;
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Hash chain of 3-byte prefixes. */
+    chain = m->max_chain;
+    if (maxlen >= 3u && pos + 2u < m->n) {
+        int32_t cand = m->head[um_hash3(m->buf + pos)];
+        while (cand >= 0 && chain-- > 0) {
+            uint32_t c = (uint32_t)cand;
+            int32_t next;
+            uint32_t dist;
+            if (c >= pos)
+                break;
+            dist = pos - c;
+            if (dist > m->dic || dist > pos)
+                break;
+            next = m->prev[um_slot(m, c)];
+            if (next >= (int32_t)c)
+                next = -1;
+            if (best_len < maxlen &&
+                m->buf[c] == m->buf[pos] &&
+                m->buf[c + 1] == m->buf[pos + 1] &&
+                m->buf[c + 2] == m->buf[pos + 2]) {
+                uint32_t l = um_match_len(m->buf + pos, m->buf + c, maxlen);
+                if (l > best_len) {
+                    best_len = l;
+                    best_dist = dist;
+                    if (l == maxlen)
+                        break;
+                }
+            }
+            cand = next;
+        }
+    }
+
+    if (best_len >= UM_MIN_MATCH) {
+        *out_dist = best_dist;
+        return best_len;
+    }
+    return 0;
+}
+
+int sqx_ultra_encode(sqx_ultra *u, const uint8_t *src, size_t len,
+                     uint32_t dict_size, uint8_t **out, size_t *out_len)
+{
+    sqx_bitw w;
+    sqx_ultra_rce rc;
+    um_matcher m;
+    uint32_t state = 0, prev_state = 0, prev_byte = 0;
+    uint32_t rep[4] = { 0, 0, 0, 0 };
+    uint32_t pos = 0;
+
+    *out = NULL;
+    *out_len = 0;
+    if (len > 0xFFFFFFFFu)
+        return 0;
+    if (len == 0)
+        return 1;
+    if (!u->model_pool) {
+        sqx_ultra_init(u);
+        if (!u->model_pool)
+            return 0;
+    }
+    if (dict_size == 0)
+        dict_size = 32768u;
+    if (dict_size > 33554432u)
+        dict_size = 33554432u;
+    /* Need at least 1 byte dictionary for any match. */
+    if (dict_size < 1)
+        dict_size = 1;
+
+    ultra_reset_models(u);
+    sqx_bitw_init(&w, len + 4096u);
+    if (w.err)
+        return 0;
+    rc.low = 0;
+    rc.range = 0xFFFFFFFFu;
+    rc.w = &w;
+
+    if (!um_matcher_init(&m, src, (uint32_t)len, dict_size, 96)) {
+        sqx_bitw_free(&w);
+        return 0;
+    }
+
+    while (pos < (uint32_t)len) {
+        uint32_t maxlen = (uint32_t)len - pos;
+        uint32_t rlen = 0, ridx = 0, rd = 0;
+        uint32_t nlen = 0, ndist = 0;
+        int choice = 0; /* 0 literal, 1 repeat index, 2 repeat byte, 3 normal */
+
+
+        if (maxlen > UM_MAX_MATCH)
+            maxlen = UM_MAX_MATCH;
+
+        /* 1) repeat-distance matches */
+        if (maxlen >= 2u) {
+            for (uint32_t i = 0; i < 4u; i++) {
+                uint32_t d = rep[i] + 1u;
+                if (d > pos)
+                    continue;
+                {
+                    uint32_t l = um_match_len(src + pos, src + pos - d,
+                                              maxlen);
+                    if (l > rlen) {
+                        rlen = l;
+                        ridx = i;
+                        rd = rep[i];
+                    }
+                }
+            }
+            if (rlen < 2u) {
+                rlen = 0;
+                ridx = 0;
+                rd = 0;
+            }
+        }
+
+        /* 2) standard LZ match.
+         * Length-2 matches at long distances cost more than two literals;
+         * keep them only for nearby pairs (cheap distance code). */
+        if (maxlen >= 2u) {
+            ndist = 0;
+            nlen = um_find_match(&m, pos, &ndist);
+            if (nlen == 2u && ndist > 256u) {
+                nlen = 0;
+                ndist = 0;
+            }
+            if (nlen < 2u) {
+                nlen = 0;
+                ndist = 0;
+            }
+        }
+
+        /* Token selection: repeat forms are cheap (no distance symbol). */
+        if (rlen >= 2u && (nlen == 0 || rlen + 1u >= nlen)) {
+            choice = 1;
+        } else if (nlen >= 2u) {
+            choice = 3;
+        } else if (pos >= 1u && rep[0] + 1u <= pos &&
+                   src[pos] == src[pos - (rep[0] + 1u)]) {
+            choice = 2;                   /* single-byte repeat (rep idx 4) */
+        } else {
+            choice = 0;
+        }
+
+        {
+            uint32_t ps = pos & 3u;
+            uint32_t ctx_match = (prev_state * 4u + state) * 4u + ps;
+            uint32_t ctx_rep = prev_state * 4u + state;
+            uint32_t after, actual_d, len_tok;
+
+            if (choice == 0) {
+                uenc_bit(&u->is_match[ctx_match], &rc, 0);
+                {
+                    sqx_ultra_bytemodel *bm = (state == 0)
+                        ? &u->lit_state0[prev_byte]
+                        : &u->lit_state_other[prev_byte];
+                    uenc_byte(bm, &rc, src[pos]);
+                }
+                prev_byte = src[pos];
+                prev_state = state;
+                state = 0;
+                um_insert(&m, pos);
+                pos++;
+                continue;
+            }
+
+            uenc_bit(&u->is_match[ctx_match], &rc, 1);
+
+            if (choice == 1) {
+                /* Repeat from one of rep[0..3]. */
+                uenc_bit(&u->is_rep[ctx_rep], &rc, 1);
+                uenc_fenwick(&u->rep_index[state], &rc, ridx);
+                len_tok = rlen;
+                uenc_length(u, &rc, 1, len_tok, state);
+                actual_d = rd + 1u;
+                for (uint32_t i = ridx; i > 0; i--)
+                    rep[i] = rep[i - 1u];
+                rep[0] = rd;
+                after = pos + len_tok;
+                prev_state = state;
+                state = 2;
+            } else if (choice == 2) {
+                /* Single-byte repeat (rep index 4). */
+                uenc_bit(&u->is_rep[ctx_rep], &rc, 1);
+                uenc_fenwick(&u->rep_index[state], &rc, 4);
+                len_tok = 1;
+                actual_d = rep[0] + 1u;
+                after = pos + 1u;
+                prev_state = state;
+                state = 3;
+            } else {
+                uint32_t d = ndist - 1u;
+                /* Normal match. */
+                uenc_bit(&u->is_rep[ctx_rep], &rc, 0);
+                len_tok = nlen;
+                uenc_length(u, &rc, 0, len_tok, state);
+                uenc_distance(u, &rc, len_tok, d);
+                rep[3] = rep[2];
+                rep[2] = rep[1];
+                rep[1] = rep[0];
+                rep[0] = d;
+                actual_d = ndist;
+                after = pos + len_tok;
+                prev_state = state;
+                state = 1;
+            }
+
+            /* Match output advance and prev_byte update (mirror decoder). */
+            prev_byte = (after >= actual_d && after - actual_d < len)
+                        ? src[after - actual_d] : 0u;
+            um_insert_range(&m, pos, len_tok);
+            pos = after;
+        }
+    }
+
+    uenc_rc_flush(&rc);
+    sqx_bitw_flush(&w);
+
+    um_matcher_free(&m);
+
+    if (w.err) {
+        sqx_bitw_free(&w);
+        return 0;
+    }
+    *out = w.buf;
+    *out_len = w.len;
+    u->out_len = 0;
+    return 1;
+}

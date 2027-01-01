@@ -12,6 +12,7 @@
 #include "lz.h"
 #include "ppm8.h"
 #include "audio.h"
+#include "ultra.h"
 #include "sqx.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1139,8 +1140,10 @@ int sqx_create_archive(const char *out_path, char *const *in_paths, int n_in,
     uint8_t *main_blk;
     sqx_ppm8 *p8 = NULL;
     sqx_audio audio;
+    sqx_ultra ultra;
     uint32_t audio_crc = 0;
     int have_audio_crc = 0;
+    int ultra_ready = 0;
     int rc = 0;
 
     if (n_in < 1)
@@ -1164,12 +1167,27 @@ int sqx_create_archive(const char *out_path, char *const *in_paths, int n_in,
             return 1;
         }
     }
+    if (method == SQX_METHOD_ULTRA) {
+        if (arcer_ver < SQX_ARCVER_20) {
+            fprintf(stderr, "Method 7 (Ultra) is only supported in SQX 2.0 format\n");
+            sqx_ppm8_free(p8);
+            return 1;
+        }
+        sqx_ultra_init(&ultra);
+        if (!ultra.model_pool) {
+            sqx_ppm8_free(p8);
+            return 1;
+        }
+        ultra_ready = 1;
+    }
     out = fopen(out_path, "wb");
     if (!out) {
         fprintf(stderr, "%s: cannot create file\n", out_path);
         sqx_ppm8_free(p8);
         if (method == SQX_METHOD_AUDIO)
             sqx_audio_free(&audio);
+        if (ultra_ready)
+            sqx_ultra_free(&ultra);
         return 1;
     }
 
@@ -1223,6 +1241,13 @@ int sqx_create_archive(const char *out_path, char *const *in_paths, int n_in,
             }
             audio_crc = acrc;
             have_audio_crc = 1;
+        } else if (method == SQX_METHOD_ULTRA) {
+            if (!sqx_ultra_encode(&ultra, buf, len, dic_size, &data, &dlen)) {
+                fprintf(stderr, "%s: Ultra compression failed\n", path);
+                free(buf);
+                rc = 1;
+                break;
+            }
         } else if (!sqx_create_stream(buf, len, arcer_ver, dic_size, method,
                                       &data, &dlen)) {
             fprintf(stderr, "%s: compression failed\n", path);
@@ -1277,5 +1302,7 @@ int sqx_create_archive(const char *out_path, char *const *in_paths, int n_in,
     sqx_ppm8_free(p8);
     if (method == SQX_METHOD_AUDIO)
         sqx_audio_free(&audio);
+    if (ultra_ready)
+        sqx_ultra_free(&ultra);
     return rc;
 }

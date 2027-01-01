@@ -587,7 +587,7 @@ int main(int argc, char **argv)
                        "https://github.com/seb3773/Squeez-c\n\n");
             }
             printf("usage: %s [options] <command> archive.sqx ...\n"
-                   "       %s create out.sqx [--fmt=11|20] [--method=1..6] [--dict=KB] [--ppm-order=2..16] [--ppm-mem=MB] file...\n\n"
+                   "       %s create out.sqx [--fmt=11|20] [--method=1..7] [--dict=KB] [--ppm-order=2..16] [--ppm-mem=MB] file...\n\n"
                    "commands:\n"
                    "  list, l     List archive contents\n"
                    "  extract, x  Extract files with folder structure\n"
@@ -617,7 +617,7 @@ int main(int argc, char **argv)
 
     if (n_pos < 1) {
         printf("usage: %s [options] <command> archive.sqx ...\n"
-               "       %s create out.sqx [--fmt=11|20] [--method=1..6] [--dict=KB] [--ppm-order=2..16] [--ppm-mem=MB] file...\n\n"
+               "       %s create out.sqx [--fmt=11|20] [--method=1..7] [--dict=KB] [--ppm-order=2..16] [--ppm-mem=MB] file...\n\n"
                "commands:\n"
                "  list, l     List archive contents\n"
                "  extract, x  Extract files with folder structure\n"
@@ -645,9 +645,9 @@ int main(int argc, char **argv)
 
         if (n_pos < 3) {
             fprintf(stderr,
-                    "usage: %s create out.sqx [--fmt=11|20] [--method=1..6]"
+                    "usage: %s create out.sqx [--fmt=11|20] [--method=1..7]"
                     " [--dict=KB] [--ppm-order=2..16] [--ppm-mem=MB] file...\n"
-                    "       (method 5 = audio 2.0 from 16-bit PCM WAV, 6 = PPMd)\n",
+                    "       (method 5 = audio 2.0 from 16-bit PCM WAV, 6 = PPMd, 7 = Ultra)\n",
                     argv[0]);
             return 2;
         }
@@ -673,9 +673,9 @@ int main(int argc, char **argv)
             free(files);
             return 2;
         }
-        if (method < 1 || method > 6) {
-            fprintf(stderr, "--method must be 1 to 4 (LZH), 5 (audio 2.0)"
-                            " or 6 (PPMd 2.0)\n");
+        if (method < 1 || method > 7) {
+            fprintf(stderr, "--method must be 1 to 4 (LZH), 5 (audio 2.0),"
+                            " 6 (PPMd 2.0) or 7 (Ultra 2.0)\n");
             free(files);
             return 2;
         }
@@ -687,6 +687,11 @@ int main(int argc, char **argv)
         if (method == 5 && arcer_ver != 20) {
             fprintf(stderr, "Audio encoding is only supported in SQX 2.0 format"
                             " (16-bit PCM WAV)\n");
+            free(files);
+            return 2;
+        }
+        if (method == 7 && arcer_ver != 20) {
+            fprintf(stderr, "Method 7 (Ultra) is only supported in SQX 2.0 format\n");
             free(files);
             return 2;
         }

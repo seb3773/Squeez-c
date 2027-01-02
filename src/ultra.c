@@ -700,8 +700,6 @@ static void uenc_byte(sqx_ultra_bytemodel *m, sqx_ultra_rce *rc,
 static void uenc_length(sqx_ultra *u, sqx_ultra_rce *rc, int is_rep,
                         uint32_t length, uint32_t state)
 {
-    static const uint32_t base[9] = { 2, 3, 4, 6, 10, 18, 34, 66, 130 };
-    static const uint32_t nsym[9] = { 0, 0, 2, 4, 8, 16, 32, 64, 128 };
     uint32_t slot, sub = 0;
 
     if (length < 4)
@@ -723,16 +721,16 @@ static void uenc_length(sqx_ultra *u, sqx_ultra_rce *rc, int is_rep,
 
     if (slot >= 2) {
         if (slot == 8 && length >= 257)
-            sub = 127;
+            sub = ULTRA_LEN_NSYM[8] - 1u;
         else
-            sub = length - base[slot];
+            sub = length - ULTRA_LEN_BASE[slot];
     }
 
     {   /* slot mode */
         sqx_ultra_fenwick *ms = is_rep ? &u->rep_len_slot[state]
                                        : &u->len_slot[state];
         uenc_fenwick(ms, rc, slot);
-        if (nsym[slot] > 0) {
+        if (ULTRA_LEN_NSYM[slot] > 0) {
             sqx_ultra_fenwick *ss = is_rep
                 ? &u->rep_len_sub[state][slot]
                 : &u->len_sub[state][slot];
@@ -975,7 +973,7 @@ int sqx_ultra_encode(sqx_ultra *u, const uint8_t *src, size_t len,
 
     *out = NULL;
     *out_len = 0;
-    if (len > 0xFFFFFFFFu)
+    if (len > 0x7FFFFFFFu)
         return 0;
     if (len == 0)
         return 1;
@@ -993,7 +991,7 @@ int sqx_ultra_encode(sqx_ultra *u, const uint8_t *src, size_t len,
         dict_size = 1;
 
     ultra_reset_models(u);
-    sqx_bitw_init(&w, len + 4096u);
+    sqx_bitw_init(&w, 0);
     if (w.err)
         return 0;
     rc.low = 0;

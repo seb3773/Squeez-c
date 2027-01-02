@@ -273,7 +273,7 @@ For exhaustive reverse-engineered architectural specifications, block headers, H
 
 ## Acknowledgments
 
-Special thanks to [@roytam1](https://github.com/roytam1) for his independent reverse-engineering and parallel reference implementation of the SQX 2.0 Method 7 Ultra codec (PR [#1](https://github.com/seb3773/Squeez-c/pull/1)), which provided valuable cross-validation for the bitstream specification.
+Special thanks to [@roytam1](https://github.com/roytam1) for his independent reverse-engineering and parallel reference implementation of the SQX 2.0 Method 7 Ultra codec (PR [#1](https://github.com/seb3773/Squeez-c/pull/1)), which provided valuable cross-validation for the bitstream specification, and for contributing the Method 7 Ultra encoder (PR [#2](https://github.com/seb3773/Squeez-c/pull/2), PR [#3](https://github.com/seb3773/Squeez-c/pull/3)).
 
 ---
 
